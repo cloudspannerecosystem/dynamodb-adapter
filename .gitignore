@@ -14,7 +14,7 @@
 # Dependency directories (remove the comment below to include it)
 # vendor/
 
-.env
 dynamodb-adapter
 __debug*
-.vscode
+config.bat
+node_modules
