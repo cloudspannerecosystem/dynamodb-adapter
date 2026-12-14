@@ -13,32 +13,25 @@
 # limitations under the License.
 
 # Multi-stage build to create the binary
-FROM golang:1.24 AS builder
+FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
 WORKDIR /go/src/dynamodb-adapter
 
-# Force the go compiler to use modules
-ENV GO111MODULE=on
+# Download dependencies in their own layer so it is only rebuilt when go.mod or go.sum change.
+COPY go.mod go.sum ./
+RUN go mod download
 
 COPY . .
 
-#This is the 'magic' step that will download all the dependencies that are specified in
-# the go.mod and go.sum file.
-# Because of how the layer caching system works in Docker, the  go mod download 
-# command will _ only_ be re-run when the go.mod or go.sum file change 
-# (or when we add another docker instruction this line)
-RUN go mod download
-
-# Build the package
+# Static binary so it runs on the distroless static base.
 ARG PROXY_RELEASE_VERSION
-RUN go build \
+RUN CGO_ENABLED=0 go build -trimpath \
   -ldflags "-X github.com/cloudspannerecosystem/dynamodb-adapter/config.proxyReleaseVersion=${PROXY_RELEASE_VERSION}" \
   -o dynamodb-adapter
 
-# Multi-stage build to create a minimal runtime image
-# Run the executable
-FROM debian:bookworm-slim
+# Minimal runtime image: CA certificates and tzdata, no shell or package manager, non-root user.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 WORKDIR /app
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /go/src/dynamodb-adapter/dynamodb-adapter .
 COPY config.yaml .
+USER nonroot:nonroot
 CMD ["./dynamodb-adapter"]
