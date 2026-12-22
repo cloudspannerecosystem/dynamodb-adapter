@@ -102,6 +102,8 @@ var (
 )
 
 var (
+	// attributeNameRegex validates a Spanner column identifier.
+	attributeNameRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	// Regular expressions to match the beginning of the query
 	selectRegex = regexp.MustCompile(`(?i)^\s*SELECT`)
 	insertRegex = regexp.MustCompile(`(?i)^\s*INSERT`)
@@ -583,6 +585,9 @@ func buildKeyConditionsClause(
 	clauses := []string{}
 
 	for attr, cond := range conds {
+		if !attributeNameRegex.MatchString(attr) {
+			return "", nil, errors.New("ValidationException", fmt.Sprintf("Invalid attribute name in KeyConditions: %q", attr))
+		}
 		paramBase := attr + "_cond"
 		vals := cond.AttributeValueList
 		op := cond.ComparisonOperator
@@ -599,15 +604,18 @@ func buildKeyConditionsClause(
 			if err != nil {
 				return "", nil, err
 			}
-			clauses = append(clauses, fmt.Sprintf("%s %s @%s", attr, sqlOp, paramBase))
+			clauses = append(clauses, fmt.Sprintf("`%s` %s @%s", attr, sqlOp, paramBase))
 			params[paramBase] = val
 
 		case "BEGINS_WITH":
+			if len(vals) != 1 {
+				return "", nil, errors.New("ValidationException", "BEGINS_WITH operator requires exactly one value")
+			}
 			val, err := extractKeyConditionDynamoValue(vals[0])
 			if err != nil {
 				return "", nil, err
 			}
-			clauses = append(clauses, fmt.Sprintf("STARTS_WITH(%s, @%s)", attr, paramBase))
+			clauses = append(clauses, fmt.Sprintf("STARTS_WITH(`%s`, @%s)", attr, paramBase))
 			params[paramBase] = val
 
 		case "BETWEEN":
@@ -622,7 +630,7 @@ func buildKeyConditionsClause(
 			if err2 != nil {
 				return "", nil, err2
 			}
-			clauses = append(clauses, fmt.Sprintf("%s BETWEEN @%s1 AND @%s2", attr, paramBase, paramBase))
+			clauses = append(clauses, fmt.Sprintf("`%s` BETWEEN @%s1 AND @%s2", attr, paramBase, paramBase))
 			params[paramBase+"1"] = val1
 			params[paramBase+"2"] = val2
 		default:
