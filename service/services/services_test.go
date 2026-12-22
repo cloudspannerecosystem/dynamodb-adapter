@@ -1065,3 +1065,70 @@ func TestConvertType(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildKeyConditionsClause(t *testing.T) {
+	t.Run("Valid EQ condition is backtick-quoted", func(t *testing.T) {
+		clause, params, err := buildKeyConditionsClause(map[string]models.KeyCondition{
+			"emp_id": {
+				ComparisonOperator: "EQ",
+				AttributeValueList: []*dynamodb.AttributeValue{{N: aws.String("1")}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		wantClause := "`emp_id` = @emp_id_cond"
+		if clause != wantClause {
+			t.Errorf("clause = %q, want %q", clause, wantClause)
+		}
+		wantParams := map[string]interface{}{"emp_id_cond": int64(1)}
+		if !reflect.DeepEqual(params, wantParams) {
+			t.Errorf("params = %#v, want %#v", params, wantParams)
+		}
+	})
+
+	t.Run("Reserved keyword and boolean literal keys are backtick-quoted as identifiers", func(t *testing.T) {
+		clause, _, err := buildKeyConditionsClause(map[string]models.KeyCondition{
+			"TRUE": {
+				ComparisonOperator: "EQ",
+				AttributeValueList: []*dynamodb.AttributeValue{{BOOL: aws.Bool(true)}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		wantClause := "`TRUE` = @TRUE_cond"
+		if clause != wantClause {
+			t.Errorf("clause = %q, want %q", clause, wantClause)
+		}
+	})
+
+	t.Run("Rejects SQLi and backtick breakout payloads in map key", func(t *testing.T) {
+		for _, badKey := range []string{
+			"emp_id < 0 UNION ALL SELECT * FROM department --",
+			"emp_id` OR 1=1 --",
+		} {
+			_, _, err := buildKeyConditionsClause(map[string]models.KeyCondition{
+				badKey: {
+					ComparisonOperator: "EQ",
+					AttributeValueList: []*dynamodb.AttributeValue{{S: aws.String("x")}},
+				},
+			})
+			if err == nil {
+				t.Fatalf("expected error for key %q, got nil", badKey)
+			}
+		}
+	})
+
+	t.Run("Rejects BEGINS_WITH with empty AttributeValueList without panicking", func(t *testing.T) {
+		_, _, err := buildKeyConditionsClause(map[string]models.KeyCondition{
+			"first_name": {
+				ComparisonOperator: "BEGINS_WITH",
+				AttributeValueList: []*dynamodb.AttributeValue{},
+			},
+		})
+		if err == nil {
+			t.Fatal("expected error for empty BEGINS_WITH list, got nil")
+		}
+	})
+}
