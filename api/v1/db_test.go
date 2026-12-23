@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/dynamodb"
 	"github.com/cloudspannerecosystem/dynamodb-adapter/models"
+	otelgo "github.com/cloudspannerecosystem/dynamodb-adapter/otel"
 	"github.com/cloudspannerecosystem/dynamodb-adapter/service/services"
 	"github.com/cloudspannerecosystem/dynamodb-adapter/storage"
 
@@ -135,4 +136,56 @@ func TestTransactGetItems_ValidRequestWithMultipleItems(t *testing.T) {
 	mockSvc.AssertNumberOfCalls(t, "TransactGetItem", 1)
 	mockSvc.AssertNumberOfCalls(t, "TransactGetProjectionCols", 2)
 	mockSvc.AssertExpectations(t)
+}
+
+func TestExecuteStatement_ResetsSpoofedAttrParams(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	origProxy := models.GlobalProxy
+	origConfig := models.DbConfigMap
+	origDDL := models.TableDDL
+	t.Cleanup(func() {
+		models.GlobalProxy = origProxy
+		models.DbConfigMap = origConfig
+		models.TableDDL = origDDL
+	})
+
+	models.GlobalProxy = &models.Proxy{
+		OtelInst: &otelgo.OpenTelemetry{Config: &otelgo.OTelConfig{}},
+	}
+	models.DbConfigMap = map[string]models.TableConfig{
+		"employee": {ActualTable: "employee", PartitionKey: "emp_id"},
+	}
+	models.TableDDL = map[string]map[string]string{
+		"employee": {"emp_id": "S", "status": "S"},
+	}
+
+	// Without resetting AttrParams before unwrapping Parameters, the extra caller-supplied
+	// entries would satisfy the exact placeholder count check in prepareAndBindDML.
+	t.Run("Rejects spoofed AttrParams end-to-end when Parameters count is short", func(t *testing.T) {
+		body := `{"Statement":"UPDATE employee SET status = ? WHERE emp_id = ?","Parameters":[{"S":"active"}],"AttrParams":["injected"]}`
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1", bytes.NewBufferString(body))
+
+		(&APIHandler{}).ExecuteStatement(c)
+
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		var resp map[string]interface{}
+		assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "ValidationException", resp["code"])
+	})
+
+	t.Run("Rejects spoofed AttrParams end-to-end on DELETE without Parameters", func(t *testing.T) {
+		body := `{"Statement":"DELETE FROM employee WHERE emp_id = ?","AttrParams":["E1"]}`
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1", bytes.NewBufferString(body))
+
+		(&APIHandler{}).ExecuteStatement(c)
+
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		var resp map[string]interface{}
+		assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "ValidationException", resp["code"])
+	})
 }

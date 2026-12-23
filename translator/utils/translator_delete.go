@@ -1,19 +1,28 @@
 package translator
 
 import (
+	"fmt"
+
 	"github.com/antlr4-go/antlr/v4"
+	"github.com/cloudspannerecosystem/dynamodb-adapter/pkg/errors"
 	"github.com/cloudspannerecosystem/dynamodb-adapter/third_party/amazon_apache/translator/PartiQLParser/parser"
 )
 
 // Methods for DELETE Listener
 func (l *DeleteQueryListener) EnterDeleteCommand(ctx *parser.DeleteCommandContext) {
-	if fromCtx, ok := ctx.FromClauseSimple().(*parser.FromClauseSimpleExplicitContext); ok {
+	if ctx == nil {
+		return
+	}
+	if fromCtx, ok := ctx.FromClauseSimple().(*parser.FromClauseSimpleExplicitContext); ok && fromCtx != nil && fromCtx.PathSimple() != nil {
 		l.Table = fromCtx.PathSimple().GetText()
 	}
 }
 
 // Extracts WHERE conditions for DELETE
 func (l *DeleteQueryListener) EnterPredicateComparison(ctx *parser.PredicateComparisonContext) {
+	if ctx == nil || ctx.GetLhs() == nil || ctx.GetOp() == nil || ctx.GetRhs() == nil {
+		return
+	}
 	column := ctx.GetLhs().GetText()
 	operator := ctx.GetOp().GetText()
 	value := ctx.GetRhs().GetText()
@@ -24,18 +33,28 @@ func (l *DeleteQueryListener) EnterPredicateComparison(ctx *parser.PredicateComp
 		Value:    value,
 	})
 }
+
+func (l *DeleteQueryListener) EnterPredicateIn(ctx *parser.PredicateInContext) {
+	l.hasIn = true
+}
+
 func (t *Translator) ToSpannerDelete(query string) (*DeleteUpdateQueryMap, error) {
-	deleteQueryMap := &DeleteUpdateQueryMap{}
+	tree, err := parsePartiQL(query)
+	if err != nil {
+		return nil, err
+	}
+
 	deleteListener := &DeleteQueryListener{}
+	antlr.ParseTreeWalkerDefault.Walk(deleteListener, tree)
+	if deleteListener.hasIn {
+		return nil, errors.New("ValidationException", "IN operator is not supported")
+	}
 
-	// Lexer and parser setup
-	lexer := parser.NewPartiQLLexer(antlr.NewInputStream(query))
-	stream := antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel)
-	p := parser.NewPartiQLParser(stream)
-
-	// Parse the input query
-	antlr.ParseTreeWalkerDefault.Walk(deleteListener, p.Root())
-	deleteQueryMap.Table = deleteListener.Table
+	deleteQueryMap := &DeleteUpdateQueryMap{
+		Table:        deleteListener.Table,
+		QueryType:    "DELETE",
+		PartiQLQuery: query,
+	}
 
 	// Populate deleteQueryMap.Clauses from deleteListener.Where
 	if len(deleteListener.Where) > 0 {
@@ -47,15 +66,19 @@ func (t *Translator) ToSpannerDelete(query string) (*DeleteUpdateQueryMap, error
 			})
 		}
 	}
-	deleteQueryMap.QueryType = "DELETE"
-	deleteQueryMap.PartiQLQuery = query
-	deleteQueryMap.SpannerQuery = createSpannerDeleteQuery(deleteListener.Table, deleteQueryMap.Clauses)
+	spannerQuery, err := CreateSpannerDeleteQuery(deleteListener.Table, deleteQueryMap.Clauses)
+	if err != nil {
+		return nil, err
+	}
+	deleteQueryMap.SpannerQuery = spannerQuery
 	return deleteQueryMap, nil
 }
 
-// createSpannerDeleteQuery generates the Spanner delete query using Parsed information.
-//
-// It takes the table name and an array of clauses as input and returns the generated query string.
-func createSpannerDeleteQuery(table string, clauses []Clause) string {
-	return "DELETE FROM " + table + buildWhereClause(clauses) + ";"
+// CreateSpannerDeleteQuery generates a parameterized, backtick-quoted Spanner DELETE statement.
+func CreateSpannerDeleteQuery(table string, clauses []Clause) (string, error) {
+	whereClause, err := buildWhereClause(clauses)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("DELETE FROM `%s`%s;", table, whereClause), nil
 }
