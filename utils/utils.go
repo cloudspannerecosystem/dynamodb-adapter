@@ -17,7 +17,6 @@ package utils
 import (
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"log"
 	"regexp"
 	"strconv"
@@ -184,6 +183,7 @@ func CreateConditionExpression(condtionExpression string, expressionAttr map[str
 	evalTokens := []string{}
 	cols := []string{}
 	ts := []string{}
+	boundValues := map[string]interface{}{}
 	var err error
 	for i := 0; i < len(tokens); i++ {
 		token := tokens[i]
@@ -199,25 +199,9 @@ func CreateConditionExpression(condtionExpression string, expressionAttr map[str
 				if !ok {
 					return nil, errors.New("ResourceNotFoundException", expressionAttr, token)
 				}
-				str := fmt.Sprint(v)
-				_, ok = v.(string)
-				if ok {
-					str = "\"" + str + "\""
-				}
-				switch v.(type) { // TODO: Support timestamp and big.rat
-				case float64:
-					str = fmt.Sprintf("%f", v)
-				case int64:
-					str = fmt.Sprintf("%d", v)
-				case []interface{}:
-					// Handle lists by converting them to JSON for easier evaluation
-					listBytes, err := json.Marshal(v)
-					if err != nil {
-						return nil, errors.New("InvalidListException", err.Error(), token)
-					}
-					str = string(listBytes)
-				}
-				sb.WriteString(str)
+				valKey := "VAL" + strconv.Itoa(i)
+				boundValues[valKey] = v
+				sb.WriteString(valKey)
 				sb.WriteString(" ")
 				continue
 			}
@@ -253,7 +237,10 @@ func CreateConditionExpression(condtionExpression string, expressionAttr map[str
 	e.Attributes = evalTokens
 	e.Cols = cols
 	e.Tokens = ts
-	e.ValueMap = make(map[string]interface{}, len(evalTokens))
+	e.ValueMap = make(map[string]interface{}, len(evalTokens)+len(boundValues))
+	for k, v := range boundValues {
+		e.ValueMap[k] = v
+	}
 	return e, nil
 }
 
