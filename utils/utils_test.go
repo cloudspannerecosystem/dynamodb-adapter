@@ -59,7 +59,7 @@ func TestGetFieldNameFromConditionalExpression(t *testing.T) {
 }
 
 func TestCreateConditionExpression(t *testing.T) {
-	cond1, _ := expr.Compile(`TOKEN0 > "20" && TOKEN4 `)
+	cond1, _ := expr.Compile(`TOKEN0 > VAL2 && TOKEN4 `)
 
 	tests := []struct {
 		testName            string
@@ -88,7 +88,7 @@ func TestCreateConditionExpression(t *testing.T) {
 				Attributes: []string{"age", "attribute_exists(c)"},
 				Cols:       []string{"age", "c"},
 				Tokens:     []string{"TOKEN0", "TOKEN4"},
-				ValueMap:   make(map[string]interface{}),
+				ValueMap:   map[string]interface{}{"VAL2": "20"},
 			},
 		},
 	}
@@ -97,6 +97,117 @@ func TestCreateConditionExpression(t *testing.T) {
 		got, _ := CreateConditionExpression(tc.conditionExpression, tc.attributeMap)
 		assert.Equal(t, got, tc.want)
 	}
+}
+
+func TestConditionExpressionValueBinding(t *testing.T) {
+	tests := []struct {
+		name  string
+		cond  string
+		attrs map[string]interface{}
+		row   map[string]interface{}
+		want  bool
+	}{
+		{
+			name:  "embedded double quotes do not break out",
+			cond:  "owner_id = :me",
+			attrs: map[string]interface{}{":me": `x" || "a" == "a`},
+			row:   map[string]interface{}{"owner_id": "alice"},
+			want:  false,
+		},
+		{
+			name:  "embedded double quotes match exact literal value",
+			cond:  "owner_id = :me",
+			attrs: map[string]interface{}{":me": `x" || "a" == "a`},
+			row:   map[string]interface{}{"owner_id": `x" || "a" == "a`},
+			want:  true,
+		},
+		{
+			name:  "backslash and quote stays literal",
+			cond:  "owner_id = :me",
+			attrs: map[string]interface{}{":me": `x\" || true //`},
+			row:   map[string]interface{}{"owner_id": "alice"},
+			want:  false,
+		},
+		{
+			name:  "operator words inside string are not rewritten",
+			cond:  "note = :n",
+			attrs: map[string]interface{}{":n": "cats and dogs"},
+			row:   map[string]interface{}{"note": "cats and dogs"},
+			want:  true,
+		},
+		{
+			name:  "equals and OR inside string are not rewritten",
+			cond:  "note = :n",
+			attrs: map[string]interface{}{":n": "a = b OR c"},
+			row:   map[string]interface{}{"note": "a = b OR c"},
+			want:  true,
+		},
+		{
+			name:  "placeholder named like TOKEN0 cannot collide with column",
+			cond:  "owner_id = :TOKEN0",
+			attrs: map[string]interface{}{":TOKEN0": "wrong"},
+			row:   map[string]interface{}{"owner_id": "alice"},
+			want:  false,
+		},
+		{
+			name:  "newlines and unicode stay literal",
+			cond:  "note = :n",
+			attrs: map[string]interface{}{":n": "line1\n\"café\""},
+			row:   map[string]interface{}{"note": "line1\n\"café\""},
+			want:  true,
+		},
+		{
+			name:  "compound expression with multiple bound values",
+			cond:  "age > :min AND status <> :bad",
+			attrs: map[string]interface{}{":min": int64(20), ":bad": "closed"},
+			row:   map[string]interface{}{"age": int64(25), "status": "open"},
+			want:  true,
+		},
+		{
+			name:  "mixed int64 and float64 comparison",
+			cond:  "age > :min AND count = :c",
+			attrs: map[string]interface{}{":min": float64(20), ":c": int64(5)},
+			row:   map[string]interface{}{"age": int64(25), "count": float64(5)},
+			want:  true,
+		},
+		{
+			name:  "bool and list values",
+			cond:  "active = :a AND role in :roles",
+			attrs: map[string]interface{}{":a": true, ":roles": []interface{}{"admin", "editor"}},
+			row:   map[string]interface{}{"active": true, "role": "admin"},
+			want:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			eval, err := CreateConditionExpression(tc.cond, tc.attrs)
+			assert.NoError(t, err)
+			for i, attr := range tc.row {
+				for j, col := range eval.Cols {
+					if col == i {
+						eval.ValueMap[eval.Tokens[j]] = attr
+					}
+				}
+			}
+			got, _ := EvaluateExpression(eval)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("bound values survive repeated evaluation (retry simulation)", func(t *testing.T) {
+		eval, err := CreateConditionExpression("owner_id = :me", map[string]interface{}{":me": "bob"})
+		assert.NoError(t, err)
+
+		eval.ValueMap["TOKEN0"] = "alice"
+		got, _ := EvaluateExpression(eval)
+		assert.Equal(t, false, got)
+
+		eval.ValueMap["TOKEN0"] = "bob"
+		got, err = EvaluateExpression(eval)
+		assert.NoError(t, err)
+		assert.Equal(t, true, got)
+	})
 }
 
 func TestEvaluateExpression(t *testing.T) {
