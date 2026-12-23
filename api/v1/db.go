@@ -1019,6 +1019,7 @@ func (h *APIHandler) ExecuteStatement(c *gin.Context) {
 		c.JSON(errors.New("ValidationException", err).HTTPResponse(execStmt))
 	} else {
 		execStmt.TableName = extractTableName(execStmt.Statement)
+		execStmt.AttrParams = make([]interface{}, 0, len(execStmt.Parameters))
 		for _, val := range execStmt.Parameters {
 			execStmt.AttrParams = append(execStmt.AttrParams, convertFrom("", val, execStmt.TableName, 1))
 		}

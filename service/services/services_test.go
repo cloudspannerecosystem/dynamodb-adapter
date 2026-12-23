@@ -17,6 +17,7 @@ package services
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	"cloud.google.com/go/spanner"
@@ -24,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/dynamodb"
 	"github.com/cloudspannerecosystem/dynamodb-adapter/models"
 	"github.com/cloudspannerecosystem/dynamodb-adapter/storage"
+	translator "github.com/cloudspannerecosystem/dynamodb-adapter/translator/utils"
 	"github.com/cloudspannerecosystem/dynamodb-adapter/utils"
 	"github.com/stretchr/testify/mock"
 	"gopkg.in/go-playground/assert.v1"
@@ -1064,4 +1066,480 @@ func TestConvertType(t *testing.T) {
 			t.Errorf("Expected result for input %v: %v, but got: %v", test, test.expected, result)
 		}
 	}
+}
+
+func setupDMLTestEnv(t *testing.T) {
+	t.Helper()
+	origConfig := models.DbConfigMap
+	origDDL := models.TableDDL
+	t.Cleanup(func() {
+		models.DbConfigMap = origConfig
+		models.TableDDL = origDDL
+	})
+
+	models.DbConfigMap = map[string]models.TableConfig{
+		"employee":                        {ActualTable: "employee", PartitionKey: "emp_id"},
+		"emp_alias":                       {ActualTable: "employee", PartitionKey: "emp_id"},
+		"bad_alias_ddl":                   {ActualTable: "dynamodb_adapter_table_ddl"},
+		"bad_alias_cfg":                   {ActualTable: "DYNAMODB_ADAPTER_CONFIG_MANAGER"},
+		"bad_actual_name":                 {ActualTable: "emp-invalid"},
+		"missing_ddl":                     {ActualTable: "missing_ddl"},
+		"dynamodb_adapter_table_ddl":      {ActualTable: "dynamodb_adapter_table_ddl"},
+		"dynamodb_adapter_config_manager": {ActualTable: "dynamodb_adapter_config_manager"},
+	}
+	models.TableDDL = map[string]map[string]string{
+		"employee": {
+			"emp_id":    "S",
+			"d_id":      "S",
+			"status":    "S",
+			"address":   "S",
+			"note":      "S",
+			"name":      "S",
+			"a":         "S",
+			"b":         "S",
+			"age":       "N",
+			"is_active": "BOOL",
+		},
+		"dynamodb_adapter_table_ddl":      {"tableName": "S", "actualTable": "S"},
+		"dynamodb_adapter_config_manager": {"tableName": "S", "config": "S"},
+	}
+}
+
+func TestExecuteStatementDML_Valid(t *testing.T) {
+	tests := []struct {
+		name       string
+		isUpdate   bool
+		stmt       models.ExecuteStatement
+		wantTable  string
+		wantSQL    string
+		wantParams map[string]interface{}
+		forbidSQL  []string
+	}{
+		{
+			name:     "UPDATE parameterized",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement:  "UPDATE employee SET status = ?, age = ?, is_active = ? WHERE emp_id = ?",
+				AttrParams: []interface{}{"active", float64(33), true, "E1"},
+			},
+			wantTable: "employee",
+			wantSQL:   "UPDATE `employee` SET `status` = @set_0 , `age` = @set_1 , `is_active` = @set_2 WHERE `emp_id` = @where_0;",
+			wantParams: map[string]interface{}{
+				"set_0":   "active",
+				"set_1":   float64(33),
+				"set_2":   true,
+				"where_0": "E1",
+			},
+		},
+		{
+			name:     "UPDATE preserves literal single quotes in string parameter",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement:  "UPDATE employee SET note = ? WHERE emp_id = ?",
+				AttrParams: []interface{}{"'quoted'", "E1"},
+			},
+			wantTable: "employee",
+			wantSQL:   "UPDATE `employee` SET `note` = @set_0 WHERE `emp_id` = @where_0;",
+			wantParams: map[string]interface{}{
+				"set_0":   "'quoted'",
+				"where_0": "E1",
+			},
+		},
+		{
+			name:     "UPDATE same column in SET and WHERE uses distinct keys",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement:  "UPDATE employee SET status = ? WHERE status = ?",
+				AttrParams: []interface{}{"inactive", "active"},
+			},
+			wantTable: "employee",
+			wantSQL:   "UPDATE `employee` SET `status` = @set_0 WHERE `status` = @where_0;",
+			wantParams: map[string]interface{}{
+				"set_0":   "inactive",
+				"where_0": "active",
+			},
+		},
+		{
+			name:     "UPDATE inline literals with multi-word string, numeric, bool, and empty string",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement: "UPDATE employee SET address = 'New Shamli', note = '', age = -12.5, is_active = false WHERE is_active = true",
+			},
+			wantTable: "employee",
+			wantSQL:   "UPDATE `employee` SET `address` = @set_0 , `note` = @set_1 , `age` = @set_2 , `is_active` = @set_3 WHERE `is_active` = @where_0;",
+			wantParams: map[string]interface{}{
+				"set_0":   "New Shamli",
+				"set_1":   "",
+				"set_2":   float64(-12.5),
+				"set_3":   false,
+				"where_0": true,
+			},
+		},
+		{
+			name:     "UPDATE mixed inline literal and parameter",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement:  "UPDATE employee SET status = 'active' WHERE emp_id = ?",
+				AttrParams: []interface{}{"E2"},
+			},
+			wantTable: "employee",
+			wantSQL:   "UPDATE `employee` SET `status` = @set_0 WHERE `emp_id` = @where_0;",
+			wantParams: map[string]interface{}{
+				"set_0":   "active",
+				"where_0": "E2",
+			},
+		},
+		{
+			name:     "UPDATE quoted question mark is not counted as placeholder",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement:  "UPDATE employee SET note = '?' WHERE emp_id = ?",
+				AttrParams: []interface{}{"E3"},
+			},
+			wantTable: "employee",
+			wantSQL:   "UPDATE `employee` SET `note` = @set_0 WHERE `emp_id` = @where_0;",
+			wantParams: map[string]interface{}{
+				"set_0":   "?",
+				"where_0": "E3",
+			},
+		},
+		{
+			name:     "UPDATE PartiQL doubled single quotes unescaped",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement: "UPDATE employee SET note = '''' WHERE name = 'O''Brien'",
+			},
+			wantTable: "employee",
+			wantSQL:   "UPDATE `employee` SET `note` = @set_0 WHERE `name` = @where_0;",
+			wantParams: map[string]interface{}{
+				"set_0":   "'",
+				"where_0": "O'Brien",
+			},
+		},
+		{
+			name:     "UPDATE alias rewritten to backtick-quoted actual table",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement: "UPDATE emp_alias SET status = 'ok' WHERE emp_id = 'E4'",
+				TableName: "ignored_regex_table",
+			},
+			wantTable: "employee",
+			wantSQL:   "UPDATE `employee` SET `status` = @set_0 WHERE `emp_id` = @where_0;",
+			wantParams: map[string]interface{}{
+				"set_0":   "ok",
+				"where_0": "E4",
+			},
+		},
+		{
+			name:     "DELETE repeated WHERE column binds distinct values",
+			isUpdate: false,
+			stmt: models.ExecuteStatement{
+				Statement: "DELETE FROM employee WHERE age >= 10 AND age <= 20",
+			},
+			wantTable: "employee",
+			wantSQL:   "DELETE FROM `employee` WHERE `age` >= @where_0 AND `age` <= @where_1;",
+			wantParams: map[string]interface{}{
+				"where_0": float64(10),
+				"where_1": float64(20),
+			},
+		},
+		{
+			name:     "DELETE parameterized",
+			isUpdate: false,
+			stmt: models.ExecuteStatement{
+				Statement:  "DELETE FROM employee WHERE emp_id = ?",
+				AttrParams: []interface{}{"E5"},
+			},
+			wantTable: "employee",
+			wantSQL:   "DELETE FROM `employee` WHERE `emp_id` = @where_0;",
+			wantParams: map[string]interface{}{
+				"where_0": "E5",
+			},
+		},
+		{
+			name:     "DELETE mixed inline literal and parameter",
+			isUpdate: false,
+			stmt: models.ExecuteStatement{
+				Statement:  "DELETE FROM employee WHERE status = 'inactive' AND emp_id = ?",
+				AttrParams: []interface{}{"E6"},
+			},
+			wantTable: "employee",
+			wantSQL:   "DELETE FROM `employee` WHERE `status` = @where_0 AND `emp_id` = @where_1;",
+			wantParams: map[string]interface{}{
+				"where_0": "inactive",
+				"where_1": "E6",
+			},
+		},
+		{
+			name:     "DELETE trailing backslash literal stays strictly bound in Params",
+			isUpdate: false,
+			stmt: models.ExecuteStatement{
+				Statement: `DELETE FROM employee WHERE a = 'x\' AND b = 'c'`,
+			},
+			wantTable: "employee",
+			wantSQL:   "DELETE FROM `employee` WHERE `a` = @where_0 AND `b` = @where_1;",
+			wantParams: map[string]interface{}{
+				"where_0": `x\`,
+				"where_1": "c",
+			},
+			forbidSQL: []string{`x\`, `'c'`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupDMLTestEnv(t)
+			tr := &translator.Translator{}
+			var (
+				parsed *translator.DeleteUpdateQueryMap
+				err    error
+			)
+			if tt.isUpdate {
+				parsed, err = tr.ToSpannerUpdate(tt.stmt.Statement)
+			} else {
+				parsed, err = tr.ToSpannerDelete(tt.stmt.Statement)
+			}
+			if err != nil {
+				t.Fatalf("unexpected translate error: %v", err)
+			}
+			if err := prepareAndBindDML(parsed, tt.stmt.AttrParams, tt.isUpdate); err != nil {
+				t.Fatalf("unexpected prepare error: %v", err)
+			}
+			if parsed.Table != tt.wantTable {
+				t.Errorf("Table = %q, want %q", parsed.Table, tt.wantTable)
+			}
+			if parsed.SpannerQuery != tt.wantSQL {
+				t.Errorf("SpannerQuery = %q, want %q", parsed.SpannerQuery, tt.wantSQL)
+			}
+			if !reflect.DeepEqual(parsed.Params, tt.wantParams) {
+				t.Errorf("Params = %#v, want %#v", parsed.Params, tt.wantParams)
+			}
+			for _, bad := range tt.forbidSQL {
+				if strings.Contains(parsed.SpannerQuery, bad) {
+					t.Errorf("SpannerQuery %q unexpectedly contained literal %q", parsed.SpannerQuery, bad)
+				}
+			}
+		})
+	}
+}
+
+func TestExecuteStatementDML_Rejected(t *testing.T) {
+	tests := []struct {
+		name     string
+		isUpdate bool
+		stmt     models.ExecuteStatement
+		wantSub  string
+	}{
+		{
+			name:     "Unmapped table rejected on DELETE without Parameters",
+			isUpdate: false,
+			stmt:     models.ExecuteStatement{Statement: "DELETE FROM secret WHERE id = '1'"},
+			wantSub:  "ResourceNotFoundException",
+		},
+		{
+			name:     "Unmapped table rejected on UPDATE without Parameters",
+			isUpdate: true,
+			stmt:     models.ExecuteStatement{Statement: "UPDATE secret SET x = '1' WHERE id = '1'"},
+			wantSub:  "ResourceNotFoundException",
+		},
+		{
+			name:     "System table ddl rejected",
+			isUpdate: false,
+			stmt:     models.ExecuteStatement{Statement: "DELETE FROM dynamodb_adapter_table_ddl WHERE tableName = 'employee'"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "System table config_manager rejected",
+			isUpdate: true,
+			stmt:     models.ExecuteStatement{Statement: "UPDATE dynamodb_adapter_config_manager SET config = 'x' WHERE tableName = 'employee'"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "System table ddl mixed case rejected",
+			isUpdate: false,
+			stmt:     models.ExecuteStatement{Statement: "DELETE FROM DynamoDB_Adapter_Table_DDL WHERE tableName = 'employee'"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "System table config_manager mixed case rejected",
+			isUpdate: false,
+			stmt:     models.ExecuteStatement{Statement: "DELETE FROM DYNAMODB_ADAPTER_CONFIG_MANAGER WHERE tableName = 'employee'"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "Alias pointing to system table ddl rejected",
+			isUpdate: true,
+			stmt:     models.ExecuteStatement{Statement: "UPDATE bad_alias_ddl SET actualTable = 'x' WHERE tableName = 'employee'"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "Alias pointing to system table config_manager rejected",
+			isUpdate: false,
+			stmt:     models.ExecuteStatement{Statement: "DELETE FROM bad_alias_cfg WHERE tableName = 'employee'"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "Regex spoof blocked because parsed table is secret",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement: "UPDATE secret SET x = 'FROM employee' WHERE id = '1'",
+				TableName: "employee",
+			},
+			wantSub: "ResourceNotFoundException",
+		},
+		{
+			name:     "Invalid ActualTable identifier rejected",
+			isUpdate: false,
+			stmt:     models.ExecuteStatement{Statement: "DELETE FROM bad_actual_name WHERE emp_id = '1'"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "Table missing from TableDDL rejected",
+			isUpdate: false,
+			stmt:     models.ExecuteStatement{Statement: "DELETE FROM missing_ddl WHERE emp_id = '1'"},
+			wantSub:  "ResourceNotFoundException: missing_ddl",
+		},
+		{
+			name:     "Bare identifier tautology rejected for string column",
+			isUpdate: false,
+			stmt:     models.ExecuteStatement{Statement: "DELETE FROM employee WHERE d_id = d_id"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "Bare identifier tautology rejected for numeric column",
+			isUpdate: false,
+			stmt:     models.ExecuteStatement{Statement: "DELETE FROM employee WHERE age = age"},
+			wantSub:  "error converting to float64",
+		},
+		{
+			name:     "Unknown column rejected",
+			isUpdate: true,
+			stmt:     models.ExecuteStatement{Statement: "UPDATE employee SET nope = '1' WHERE emp_id = '1'"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "Backtick in column rejected",
+			isUpdate: true,
+			stmt:     models.ExecuteStatement{Statement: "UPDATE employee SET \"a`b\" = '1' WHERE emp_id = '1'"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "IN operator rejected on UPDATE",
+			isUpdate: true,
+			stmt:     models.ExecuteStatement{Statement: "UPDATE employee SET status = 'active' WHERE emp_id IN ('E001', 'E002')"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "IN operator rejected on DELETE",
+			isUpdate: false,
+			stmt:     models.ExecuteStatement{Statement: "DELETE FROM employee WHERE emp_id IN ('E001', 'E002')"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "Malformed syntax rejected",
+			isUpdate: true,
+			stmt:     models.ExecuteStatement{Statement: "UPDATE employee SET"},
+			wantSub:  "ValidationException",
+		},
+		{
+			name:     "Too few parameters rejected on UPDATE",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement:  "UPDATE employee SET status = ? WHERE emp_id = ?",
+				AttrParams: []interface{}{"active"},
+			},
+			wantSub: "ValidationException",
+		},
+		{
+			name:     "Too many parameters rejected on UPDATE",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement:  "UPDATE employee SET status = ? WHERE emp_id = 'E1'",
+				AttrParams: []interface{}{"active", "extra"},
+			},
+			wantSub: "ValidationException",
+		},
+		{
+			name:     "Extra parameters rejected on inline DELETE",
+			isUpdate: false,
+			stmt: models.ExecuteStatement{
+				Statement:  "DELETE FROM employee WHERE emp_id = 'E1'",
+				AttrParams: []interface{}{"extra"},
+			},
+			wantSub: "ValidationException",
+		},
+		{
+			name:     "Missing parameter rejected on DELETE",
+			isUpdate: false,
+			stmt: models.ExecuteStatement{
+				Statement: "DELETE FROM employee WHERE emp_id = ?",
+			},
+			wantSub: "ValidationException",
+		},
+		{
+			name:     "Non-string parameter rejected for S column",
+			isUpdate: true,
+			stmt: models.ExecuteStatement{
+				Statement:  "UPDATE employee SET status = ? WHERE emp_id = 'E1'",
+				AttrParams: []interface{}{float64(123)},
+			},
+			wantSub: "ValidationException",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupDMLTestEnv(t)
+			var err error
+			if tt.isUpdate {
+				_, err = ExecuteStatementForUpdate(context.Background(), tt.stmt)
+			} else {
+				_, err = ExecuteStatementForDelete(context.Background(), tt.stmt)
+			}
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tt.wantSub)
+			}
+			if !strings.Contains(err.Error(), tt.wantSub) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tt.wantSub)
+			}
+		})
+	}
+}
+
+func TestPrepareAndBindDML_EdgeCases(t *testing.T) {
+	setupDMLTestEnv(t)
+
+	t.Run("Allocates fresh Params map without mutating prior map", func(t *testing.T) {
+		oldParams := map[string]interface{}{"stale": "value"}
+		parsed := &translator.DeleteUpdateQueryMap{
+			Table:   "employee",
+			Clauses: []translator.Clause{{Column: "emp_id", Operator: "=", Value: "'E1'"}},
+			Params:  oldParams,
+		}
+		if err := prepareAndBindDML(parsed, nil, false); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, exists := parsed.Params["stale"]; exists {
+			t.Errorf("expected fresh Params map without stale key, got %#v", parsed.Params)
+		}
+		if oldParams["stale"] != "value" || len(oldParams) != 1 {
+			t.Errorf("old Params map was mutated: %#v", oldParams)
+		}
+	})
+
+	t.Run("Rejects invalid string literals, backtick column, and disallowed operators", func(t *testing.T) {
+		cases := []*translator.DeleteUpdateQueryMap{
+			{Table: "employee", Clauses: []translator.Clause{{Column: "emp_id", Operator: "=", Value: "'"}}},
+			{Table: "employee", Clauses: []translator.Clause{{Column: "emp_id", Operator: "=", Value: "'''"}}},
+			{Table: "employee", Clauses: []translator.Clause{{Column: "emp_id", Operator: "=", Value: "bare"}}},
+			{Table: "employee", Clauses: []translator.Clause{{Column: "emp`id", Operator: "=", Value: "'1'"}}},
+			{Table: "employee", Clauses: []translator.Clause{{Column: "emp_id", Operator: "IN", Value: "'1'"}}},
+			{Table: "employee", Clauses: []translator.Clause{{Column: "emp_id", Operator: "LIKE", Value: "'E%'"}}},
+		}
+		for _, tc := range cases {
+			if err := prepareAndBindDML(tc, nil, false); err == nil || err.Error() != "ValidationException" {
+				t.Errorf("expected ValidationException for %+v, got %v", tc, err)
+			}
+		}
+	})
 }

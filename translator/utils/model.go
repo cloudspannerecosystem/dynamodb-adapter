@@ -80,6 +80,7 @@ type DeleteQueryListener struct {
 	*parser.BasePartiQLParserListener
 	Table string
 	Where []Condition
+	hasIn bool
 }
 
 type DeleteQueryMap struct {
@@ -123,4 +124,5 @@ type UpdateQueryListener struct {
 	SetColumns []string // Storage for column-specific updates.
 	Where      []Condition
 	SetClauses []SetClause
+	hasIn      bool
 }

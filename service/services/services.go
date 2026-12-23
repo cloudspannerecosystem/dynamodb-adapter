@@ -1043,6 +1043,150 @@ func ExecuteStatementForInsert(ctx context.Context, executeStatement models.Exec
 	return result, nil
 }
 
+var (
+	attributeNameRegex = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]*$")
+	controlTables      = map[string]bool{
+		"dynamodb_adapter_table_ddl":      true,
+		"dynamodb_adapter_config_manager": true,
+	}
+)
+
+func resolveAllowedTable(raw string) (string, map[string]string, error) {
+	name := utils.ChangeTableNameForSpanner(strings.Trim(raw, "\"` "))
+	if name == "" || controlTables[strings.ToLower(name)] {
+		return "", nil, errors.New("ValidationException", "Table not permitted")
+	}
+	conf, err := config.GetTableConf(name)
+	if err != nil {
+		return "", nil, err
+	}
+	actual := conf.ActualTable
+	if controlTables[strings.ToLower(actual)] || !attributeNameRegex.MatchString(actual) {
+		return "", nil, errors.New("ValidationException", "Table not permitted")
+	}
+	colDDL, ok := models.TableDDL[utils.ChangeTableNameForSpanner(actual)]
+	if !ok {
+		return "", nil, fmt.Errorf("ResourceNotFoundException: %s", raw)
+	}
+	return actual, colDDL, nil
+}
+
+func resolveAllowedColumn(col string, colDDL map[string]string) (string, error) {
+	if !attributeNameRegex.MatchString(col) {
+		return "", errors.New("ValidationException", fmt.Sprintf("invalid column name: %s", col))
+	}
+	colType, ok := colDDL[col]
+	if !ok {
+		return "", errors.New("ValidationException", fmt.Sprintf("unknown column name: %s", col))
+	}
+	return colType, nil
+}
+
+func parsePartiQLStringLiteral(col, raw string) (string, error) {
+	if len(raw) < 2 || raw[0] != '\'' || raw[len(raw)-1] != '\'' {
+		return "", errors.New("ValidationException", fmt.Sprintf("invalid string literal for column %s", col))
+	}
+	inner := raw[1 : len(raw)-1]
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\'' {
+			if i+1 >= len(inner) || inner[i+1] != '\'' {
+				return "", errors.New("ValidationException", fmt.Sprintf("invalid string literal for column %s", col))
+			}
+			b.WriteByte('\'')
+			i++
+			continue
+		}
+		b.WriteByte(inner[i])
+	}
+	return b.String(), nil
+}
+
+func bindDMLValue(col, rawExpr, colType string, attrParams []interface{}, paramIdx *int) (interface{}, error) {
+	if rawExpr == "?" {
+		raw := attrParams[*paramIdx]
+		*paramIdx++
+		if colType == "S" {
+			s, ok := raw.(string)
+			if !ok {
+				return nil, errors.New("ValidationException", fmt.Sprintf("expected string parameter for column %s", col))
+			}
+			return s, nil
+		}
+		return convertType(col, raw, colType)
+	}
+	if colType == "S" {
+		return parsePartiQLStringLiteral(col, rawExpr)
+	}
+	return convertType(col, rawExpr, colType)
+}
+
+func prepareAndBindDML(parsed *translator.DeleteUpdateQueryMap, attrParams []interface{}, requireSet bool) error {
+	actual, colDDL, err := resolveAllowedTable(parsed.Table)
+	if err != nil {
+		return err
+	}
+	if requireSet && len(parsed.UpdateSetValues) == 0 {
+		return errors.New("ValidationException", "UPDATE statement must contain at least one SET assignment")
+	}
+
+	qCount := 0
+	for _, val := range parsed.UpdateSetValues {
+		if val.Value == "?" {
+			qCount++
+		}
+	}
+	for _, clause := range parsed.Clauses {
+		if clause.Value == "?" {
+			qCount++
+		}
+	}
+	if len(attrParams) != qCount {
+		return errors.New("ValidationException", fmt.Sprintf("expected %d parameters, got %d", qCount, len(attrParams)))
+	}
+
+	params := make(map[string]interface{}, len(parsed.UpdateSetValues)+len(parsed.Clauses))
+	paramIdx := 0
+	for i, val := range parsed.UpdateSetValues {
+		colType, err := resolveAllowedColumn(val.Column, colDDL)
+		if err != nil {
+			return err
+		}
+		bound, err := bindDMLValue(val.Column, val.Value, colType, attrParams, &paramIdx)
+		if err != nil {
+			return err
+		}
+		params[fmt.Sprintf("set_%d", i)] = bound
+	}
+
+	for i, clause := range parsed.Clauses {
+		colType, err := resolveAllowedColumn(clause.Column, colDDL)
+		if err != nil {
+			return err
+		}
+		bound, err := bindDMLValue(clause.Column, clause.Value, colType, attrParams, &paramIdx)
+		if err != nil {
+			return err
+		}
+		params[fmt.Sprintf("where_%d", i)] = bound
+	}
+
+	parsed.Table = actual
+	var spannerQuery string
+	if requireSet {
+		spannerQuery, err = translator.FormSpannerUpdateQuery(parsed)
+	} else {
+		spannerQuery, err = translator.CreateSpannerDeleteQuery(parsed.Table, parsed.Clauses)
+	}
+	if err != nil {
+		return err
+	}
+	parsed.SpannerQuery = spannerQuery
+	parsed.Params = params
+	return nil
+}
+
 // ExecuteStatementForUpdate executes an update statement on a Spanner database by converting a PartiQL update statement
 // to a Spanner compatible format and performing the update operation.
 //
@@ -1059,34 +1203,8 @@ func ExecuteStatementForUpdate(ctx context.Context, executeStatement models.Exec
 	if err != nil {
 		return nil, err
 	}
-	paramMap := make(map[string]interface{})
-	if len(executeStatement.Parameters) > 0 {
-		j := len(parsedQueryObj.UpdateSetValues)
-		for i, val := range parsedQueryObj.UpdateSetValues {
-			colDLL, ok := models.TableDDL[utils.ChangeTableNameForSpanner(executeStatement.TableName)]
-			if !ok {
-				return nil, fmt.Errorf("ResourceNotFoundException: %s", executeStatement.TableName)
-			}
-			convertedValue, err := convertType(val.Column, executeStatement.AttrParams[i], colDLL[val.Column])
-			if err != nil {
-				return nil, err
-			}
-			paramMap[val.Column] = convertedValue
-
-		}
-		for _, val := range parsedQueryObj.Clauses {
-			colDLL, ok := models.TableDDL[utils.ChangeTableNameForSpanner(executeStatement.TableName)]
-			if !ok {
-				return nil, fmt.Errorf("ResourceNotFoundException: %s", executeStatement.TableName)
-			}
-			convertedValue, err := convertType(val.Column, executeStatement.AttrParams[j], colDLL[val.Column])
-			if err != nil {
-				return nil, err
-			}
-			paramMap[val.Column] = convertedValue
-			j++
-		}
-		parsedQueryObj.Params = paramMap
+	if err := prepareAndBindDML(parsedQueryObj, executeStatement.AttrParams, true); err != nil {
+		return nil, err
 	}
 	res, err := storage.GetStorageInstance().InsertUpdateOrDeleteStatement(ctx, parsedQueryObj)
 	if err != nil {
@@ -1106,26 +1224,13 @@ func ExecuteStatementForUpdate(ctx context.Context, executeStatement models.Exec
 // - map[string]interface{}: A map containing the result of the delete operation.
 // - error: An error object, if any issues arise during the execution process.
 func ExecuteStatementForDelete(ctx context.Context, executeStatement models.ExecuteStatement) (map[string]interface{}, error) {
-
 	translatorObj := translator.Translator{}
 	parsedQueryObj, err := translatorObj.ToSpannerDelete(executeStatement.Statement)
 	if err != nil {
 		return nil, err
 	}
-	newMap := make(map[string]interface{})
-	if len(executeStatement.AttrParams) > 0 {
-		for i, val := range parsedQueryObj.Clauses {
-			colDLL, ok := models.TableDDL[utils.ChangeTableNameForSpanner(executeStatement.TableName)]
-			if !ok {
-				return nil, fmt.Errorf("ResourceNotFoundException: %s", executeStatement.TableName)
-			}
-			convertedValue, err := convertType(val.Column, executeStatement.AttrParams[i], colDLL[val.Column])
-			if err != nil {
-				return nil, err
-			}
-			newMap[val.Column] = convertedValue
-		}
-		parsedQueryObj.Params = newMap
+	if err := prepareAndBindDML(parsedQueryObj, executeStatement.AttrParams, false); err != nil {
+		return nil, err
 	}
 
 	res, err := storage.GetStorageInstance().InsertUpdateOrDeleteStatement(ctx, parsedQueryObj)
